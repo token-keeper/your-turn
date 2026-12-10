@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "your-turn",
+  "version": "0.1.0",
+  "description": "입력창 아래에 지금 누구 차례인지(기다림 · 결정 · 확인)를 칩 하나와 설명 한 줄로 보여 준다",
+  "author": {"name": "brody424"},
+  "license": "MIT",
+  "keywords": ["prompt", "status", "turn", "mod"],
+  "types": "./types/index.d.ts"
+}
