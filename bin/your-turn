@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""지금 누구 차례인지 세션별 파일에 적는다. your-turn mod 가 입력창 아래에 그린다.
+
+  your-turn <기다림|결정|확인> "설명"   차례 저장
+  your-turn clear                       지우기
+  your-turn                             지금 값 보기
+  --session <id>                        맨 앞에만. 세션 id 지정 (기본: $CLAUDE_CODE_SESSION_ID)
+"""
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+
+KINDS = ("기다림", "결정", "확인")
+USAGE = '사용법: your-turn [--session <id>] <기다림|결정|확인> "설명" | clear | (인자 없음: 지금 값)'
+
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def main(argv):
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    # 맨 앞 두 인자일 때만 옵션: `your-turn 결정 --session` 은 설명이 "--session"
+    if argv[:1] == ["--session"]:
+        if len(argv) < 2:
+            fail(USAGE)
+        session = argv[1]
+        argv = argv[2:]
+    if not session:
+        fail("세션 id 가 없습니다: Claude Code 안에서 실행하거나 --session <id> 를 주세요")
+    # 허용 목록으로 경로 탈출 방지
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+        fail(f"잘못된 세션 id: {session[:128]}")
+
+    folder = os.path.join(os.path.expanduser("~"), ".claude", "your-turn")
+    path = os.path.join(folder, f"{session}.json")
+
+    if not argv:
+        try:
+            with open(path, encoding="utf-8") as f:
+                print(f.read().strip())
+        except FileNotFoundError:
+            print("없음")
+        return
+
+    if argv == ["clear"]:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+
+    if len(argv) != 2 or argv[0] not in KINDS or not argv[1].strip():
+        fail(USAGE)
+
+    # 같은 종류를 다시 쓰면 시작 시각은 그대로, 설명만 바꾼다
+    since = int(time.time() * 1000)
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        old = old if isinstance(old, dict) else {}
+        old_since = old.get("since")
+        # NaN · Infinity 는 mod 가 못 읽으니 버린다
+        if old.get("kind") == argv[0] and type(old_since) in (int, float) and math.isfinite(old_since):
+            since = old_since
+    except (OSError, ValueError, OverflowError):
+        pass
+    data = {"kind": argv[0], "text": argv[1], "since": since}
+    os.makedirs(folder, exist_ok=True)
+    # 임시 파일에 쓰고 바꿔치기: mod 가 쓰는 중인 파일을 읽지 않게
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{session}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

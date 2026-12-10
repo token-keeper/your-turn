@@ -1,0 +1,4 @@
+{
+  "description": "v0.1.0 — 입력창 아래(PromptHint)에 지금 누구 차례인지 칩 + 설명 한 줄. 값은 bin/your-turn 이 세션별 파일에 쓴다",
+  "modules": ["./register.tsx"]
+}
