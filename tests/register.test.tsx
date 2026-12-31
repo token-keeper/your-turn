@@ -87,6 +87,7 @@ function engine(on: On, files: Record<string, string>, opts: Opts = {}) {
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/t' : undefined }))
   on('fs.stat', (_, e) => {
     const body = files[e.path]
@@ -941,4 +942,88 @@ test('쉬는 중에 서브에이전트가 돌아도, turn.start 전에 끊긴 �
   await send($)
   await idle($)
   expect(await shown($, WORKING)).toEqual(DONE)
+})
+
+// 메인 턴이 멈출 때 엔진이 주는 백그라운드 일 목록 (실제 Stop 입력 모양)
+const stop = ($: Engine, n: number) =>
+  $.classic.Stop({
+    stop_hook_active: false,
+    background_tasks: Array.from({ length: n }, (_, i) => ({
+      id: `b${i}`,
+      type: 'shell',
+      status: 'running',
+      description: 'sleep',
+    })),
+  })
+const BG = (n: number) => [' 기다림 ', ` 백그라운드 작업 ${n}개 진행 중 · 12-04 18:40부터`, '? for shortcuts']
+
+test('턴이 끝날 때 백그라운드 일이 남아 있으면 확인 대신 기다림, 다 끝나면 확인', async ($, on) => {
+  const opts: Opts = { rows: TALK }
+  engine(on, {}, opts)
+  await start($)
+  await send($)
+  await begin($)
+  await stop($, 2)
+  await end($)
+  expect(await shown($)).toEqual(BG(2))
+
+  // 작업 알림이 새 턴을 띄우고, 그 턴의 Stop 이 줄어든 수를 준다
+  await send($, { kind: 'task-notification' })
+  await begin($)
+  expect(await shown($, WORKING)).toEqual(BUSY)
+  await stop($, 0)
+  await end($)
+  expect(await shown($)).toEqual(DONE)
+})
+
+test('Stop 에 목록이 없으면(옛 엔진) 예전처럼 확인', async ($, on) => {
+  engine(on, {}, { rows: TALK })
+  await start($)
+  await send($)
+  await begin($)
+  await $.classic.Stop({ stop_hook_active: false })
+  await end($)
+  expect(await shown($)).toEqual(DONE)
+})
+
+test('적힌 칩이 있으면 백그라운드 일이 있어도 적힌 칩이 먼저', async ($, on) => {
+  const files: Record<string, string> = {}
+  const clock = engine(on, files, { rows: TALK })
+  await start($)
+  await stop($, 1)
+  put(files, FILE, ASK)
+  await clock.advance(3_000)
+  expect(await shown($)).toEqual([' 결정 ', ' 방식 고르기 · 12-04 18:40부터', '? for shortcuts'])
+})
+
+test('/clear 뒤에는 백그라운드 수를 버린다', async ($, on) => {
+  engine(on, {}, { rows: TALK })
+  await start($)
+  await stop($, 1)
+  expect(await shown($)).toEqual(BG(1))
+  await $.session.load({})
+  expect(await shown($)).toEqual(FIRST)
+})
+
+for (const text of [
+  '\nYou have 1 orchestration message. Run `orca orchestration check --run run_1`.',
+  'You have new orchestration messages. They arrive next, one at a time; act on each.',
+]) {
+  test(`Orca 작업자 알림은 터미널 입력이어도 적힌 칩을 둔다 (${text.slice(0, 20).trim()})`, async ($, on) => {
+    const files: Record<string, string> = {}
+    put(files, FILE, saved('기다림', '리뷰 중 → 끝나면 보고'))
+    engine(on, files, { rows: TALK })
+    await start($)
+    await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+    expect(files[FILE]).toBe(saved('기다림', '리뷰 중 → 끝나면 보고'))
+  })
+}
+
+test('알림 문구를 인용한 사람 메시지는 칩을 지운다', async ($, on) => {
+  const files: Record<string, string> = {}
+  put(files, FILE, ASK)
+  engine(on, files, { rows: TALK })
+  await start($)
+  await $.prompt.submit({ text: '"You have 1 orchestration message" 가 뭐야?', wait: false, origin: { kind: 'composer' } })
+  expect(files[FILE]).toBe(undefined)
 })

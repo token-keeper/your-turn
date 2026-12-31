@@ -19,7 +19,7 @@ const COLORS: Record<Kind, { bg: string; fg: string }> = {
 // 모양이 바뀌면 shape 를 올린다: 예전 값을 버리고 파일에서 다시 읽는다
 const turn = atom({ plugin: 'your-turn', key: 'turn' } as const, null, { shape: 'turn-1' })
 // 적힌 칩이 없을 때 그릴 기본 칩의 재료. 파일에 쓰지 않는다: 옛 값이 되살아나거나 Claude 가 쓴 칩과 겹치지 않게
-const base = atom({ plugin: 'your-turn', key: 'base' } as const, null, { shape: 'base-1' })
+const base = atom({ plugin: 'your-turn', key: 'base' } as const, null, { shape: 'base-2' })
 
 // in 대신 hasOwn: 손으로 고친 파일의 "toString" 같은 값이 칩 종류로 통과하지 않게
 const isKind = (v: unknown): v is Kind => typeof v === 'string' && Object.hasOwn(COLORS, v)
@@ -44,6 +44,8 @@ const sinceOf = (t: Turn) => {
 function defaultTurn(b: Base, isWorking: boolean): Turn {
   // 둘 다 봐야 한다: isWorking 은 /compact 같은 명령과 keepalive 턴에도 켜지고, busySince 는 Esc 뒤 끝난 신호가 올 때까지 남는다
   if (isWorking && b.busySince !== null) return { kind: '기다림', text: '답변 쓰는 중', since: b.busySince }
+  // 맡겨 둔 일(백그라운드 셸 · 서브에이전트 · Monitor)이 남아 있으면 사람이 볼 차례가 아니다
+  if (b.bg > 0) return { kind: '기다림', text: `백그라운드 작업 ${b.bg}개 진행 중`, since: b.idleSince }
   if (!b.talked) return { kind: '결정', text: '첫 대화를 시작해주세요!', since: b.idleSince }
   return { kind: '확인', text: '답변 왔어요', since: b.idleSince }
 }
@@ -56,7 +58,7 @@ const hasTalk = async ($: EngineInterface) =>
 async function newBase($: EngineInterface): Promise<Base> {
   const session = await $.session.id()
   const idleSince = await $.clock.now()
-  return { session, talked: await hasTalk($), busySince: null, idleSince }
+  return { session, talked: await hasTalk($), busySince: null, idleSince, bg: 0 }
 }
 
 // 이 세션의 값이 없으면 새로 만든 값에, 있으면 그 값에 change 를 적용한다
@@ -148,6 +150,9 @@ async function load($: EngineInterface, force = false): Promise<void> {
 // 사람이 직접 보낸 메시지만 차례가 넘어온 것으로 본다: 터미널 Enter · 폰/웹 원격 · 데스크톱 앱 · Slack 호출.
 // 알림 · 다른 세션 · 예약 · 채널 · 플러그인(keepalive 등)이 보낸 것은 사람이 답한 게 아니라 칩을 둔다
 const PERSON_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'slack-ping'])
+// Orca 작업자 알림은 터미널에 친 글로 들어와 엔진이 composer 로 찍는다. 문구로만 가려낸다
+// ponytail: Orca 문구에 기대는 판별, 엔진이 출처를 따로 주면 그걸로 바꾼다
+const ORCA_NOTICE = /^\s*You have (?:\d+|new) orchestration messages?\b/
 
 // 사람이 답하면 칩 파일을 지운다. Claude 가 이 턴에서 새 차례를 쓰면 그 값이 다시 뜬다.
 // 실행 중인 턴에 끼워 보낸 메시지(midTurn)는 Claude 가 아직 일하는 중이라 기다림 칩을 둔다. serial 안에서만 부른다
@@ -184,7 +189,7 @@ export const register: Register = on => {
     if (e.turnId === undefined || (!isQuiet && !e.command)) quietTurn = isQuiet
     const isWork = !quietTurn && !e.command
     // 슬래시 명령(/compact 등)과 엔진이 만든 숨은 메시지(isMeta)는 질문에 답한 게 아니라 칩을 둔다
-    const isReply = PERSON_ORIGINS.has(e.origin.kind) && !e.command && !e.isMeta
+    const isReply = PERSON_ORIGINS.has(e.origin.kind) && !e.command && !e.isMeta && !ORCA_NOTICE.test(e.text)
     const midTurn = e.turnId !== undefined
     // 2초가 먼저 지나면 늦은 준비는 하지 않는다: 그 사이 Claude 가 쓴 새 칩을 지우지 않게.
     // 못 지운 옛 칩은 Claude 가 작업을 시작하며 쓰는 차례가 곧 덮어쓴다
@@ -215,6 +220,15 @@ export const register: Register = on => {
       inTurn = true
       if (!quietTurn) await updateBase($, (b, now) => ({ ...b, busySince: now }))
     }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // 메인 턴이 멈출 때 엔진이 아직 도는 백그라운드 일(셸 · 서브에이전트 · Monitor) 목록을 준다.
+  // 일이 끝나면 알림이 새 턴을 띄우고, 그 턴의 Stop 이 줄어든 수를 다시 알려 준다
+  on('classic.Stop', async ($, e, next) => {
+    const bg = e.background_tasks?.length ?? 0
+    await updateBase($, b => (b.bg === bg ? b : { ...b, bg })).catch(() => undefined)
 
     return next(e)
   }).catch(($, e, next) => next(e))
