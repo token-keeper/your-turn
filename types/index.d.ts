@@ -18,6 +18,8 @@ export type Base = {
   busySince: number | null
   // 마지막 턴이 끝난 시각, 없으면 세션을 열거나 대화를 비운 시각(epoch ms)
   idleSince: number
+  // 마지막 Stop 때 아직 돌던 백그라운드 일 수(셸 · 서브에이전트 · Monitor)
+  bg: number
 }
 
 declare module 'claude-code' {
