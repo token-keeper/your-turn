@@ -8,8 +8,20 @@ export type Turn = {
   since: number
 }
 
+// 적힌 칩이 없을 때 그릴 기본 칩의 재료. 화면에서만 쓰고 파일에 쓰지 않는다
+export type Base = {
+  // 이 값을 만든 세션 id. 지금 세션과 다르면 버리고 새로 만든다
+  session: string
+  // 대화가 있는지 (명령 기록만 있으면 false)
+  talked: boolean
+  // 도는 턴이 시작된 시각(epoch ms), 안 돌면 null
+  busySince: number | null
+  // 마지막 턴이 끝난 시각, 없으면 세션을 열거나 대화를 비운 시각(epoch ms)
+  idleSince: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    'your-turn': { turn: Shaped<Turn | null> }
+    'your-turn': { turn: Shaped<Turn | null>; base: Shaped<Base | null> }
   }
 }

@@ -1,16 +1,24 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, SessionMessage } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
 const SID = 'SID_aaa'
+const NEW_SID = 'SID_bbb'
 const FILE = `/home/t/.claude/your-turn/${SID}.json`
 const SINCE = new Date(2026, 11, 4, 18, 40).getTime()
-const HINT = {
-  plugin: 'your-turn',
-  component: 'PromptHint',
-  surface: 'terminal',
-  props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
-} as const
+const hint = (isWorking: boolean) =>
+  ({
+    plugin: 'your-turn',
+    component: 'PromptHint',
+    surface: 'terminal',
+    props: { isDraft: false, isWorking, hint: '? for shortcuts' },
+  }) as const
+const HINT = hint(false)
+const WORKING = hint(true)
+
+// 기본 칩이 그려진 화면 전체 (다른 줄이 없는 것까지 본다)
+const FIRST = [' 결정 ', ' 첫 대화를 시작해주세요! · 12-04 18:40부터', '? for shortcuts']
+const BUSY = [' 기다림 ', ' 답변 쓰는 중 · 12-04 18:40부터', '? for shortcuts']
 
 type Held = { release: () => void }
 let holding = false
@@ -25,8 +33,18 @@ const heldCount = (n: number) =>
     check()
   })
 
-function engine(on: On, files: Record<string, string>) {
-  on('session.id', () => ({ value: SID }))
+type Opts = { sid?: string; rows?: SessionMessage[] }
+function engine(on: On, files: Record<string, string>, opts: Opts = {}) {
+  on('session.id', () => ({ value: opts.sid ?? SID }))
+  on('session.messages', () => ({ value: opts.rows ?? [] }))
+  on('session.load', (_, e) => {
+    if (e.id === undefined) opts.sid = NEW_SID
+    opts.rows = []
+    // 테스트 도구는 맨 아래에서 { id } 를 돌려주는 것을 막아 { skip } 으로 답한다. mod 는 둘을 구분하지 않는다
+    return { skip: 'mock' }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/t' : undefined }))
   on('fs.stat', async (_, e) => {
     if (holding) {
@@ -75,8 +93,8 @@ const start = ($: Engine) => $.session.start({ cwd: '/', surface: 'terminal', is
 const flush = async () => {
   for (let i = 0; i < 500; i++) await Promise.resolve()
 }
-const shown = async ($: Engine) => {
-  const ui = await $.ui.mount(HINT)
+const shown = async ($: Engine, props: typeof HINT | typeof WORKING = HINT) => {
+  const ui = await $.ui.mount(props)
   const t = (await ui.findAll({ type: 'Text' })).map(x => x.text)
   await ui.unmount()
   return t
@@ -107,7 +125,7 @@ test('경쟁: 답장 지우기 중에 온 3초 확인은 건너뛰고, 지운 �
 
   expect(files[FILE]).toBe(undefined)
   await clock.advance(3_000)
-  expect(await shown($)).toEqual(['? for shortcuts'])
+  expect(await shown($, WORKING)).toEqual(BUSY)
 })
 
 test('경쟁: 읽기 중이던 3초 확인이 끝난 뒤 지운다 — 옛 값이 지운 칩을 되살리지 않는다', async ($, on) => {
@@ -129,7 +147,7 @@ test('경쟁: 읽기 중이던 3초 확인이 끝난 뒤 지운다 — 옛 값�
   await flush()
 
   expect(files[FILE]).toBe(undefined)
-  expect(await shown($)).toEqual(['? for shortcuts'])
+  expect(await shown($, WORKING)).toEqual(BUSY)
 })
 
 test('경쟁: 3초 확인이 막 쓴 기다림을 읽는 중에 끼워 보내도 기다림은 남는다', async ($, on) => {
@@ -239,5 +257,102 @@ test('5초에 포기한 읽기가 늦게 끝나 옛 값을 써도 다음 3초 �
   await clock.advance(3_000)
   await flush()
 
-  expect(await shown($)).toEqual(['? for shortcuts'])
+  expect(await shown($, WORKING)).toEqual(BUSY)
+})
+
+test('/clear: 파일 작업이 멈춰도 2초 안에 끝나고, 풀리면 옛 칩 없이 「첫 대화」', async ($, on) => {
+  reset()
+  const clock = engine(on, { [FILE]: ASK }, { rows: [{ role: 'assistant', text: '네', toolUses: [] }] })
+  await start($)
+  expect((await shown($))[1]).toBe(' 방식 고르기 · 12-04 18:40부터')
+
+  holding = true
+  const p = $.session.load({ messages: [] })
+  await heldCount(1)
+  await clock.advance(2_000)
+  expect(await p).toEqual({ skip: 'mock' })
+  holding = false
+  held[0]?.release()
+  await clock.settle()
+  expect(await shown($)).toEqual(FIRST)
+})
+
+test('경쟁: 3초 확인이 옛 세션 칩을 읽는 중에 /clear 해도 그 칩이 새 세션에 남지 않는다', async ($, on) => {
+  reset()
+  const files: Record<string, string> = {}
+  const clock = engine(on, files, { rows: [{ role: 'assistant', text: '네', toolUses: [] }] })
+  await start($)
+  files[FILE] = ASK
+
+  holdRead = true
+  const adv = clock.advance(3_000) // 3초 확인: 옛 세션의 결정을 읽은 채 멈춤
+  await heldCount(1)
+  await adv
+  holdRead = false
+  const p = $.session.load({ messages: [] })
+  await clock.settle()
+  held[0]?.release()
+  await p
+  expect(await shown($)).toEqual(FIRST)
+})
+
+test('끼워 보내기의 파일 읽기가 2초 넘게 멈췄다 풀려도 그 사이 Claude 가 쓴 결정 칩은 지우지 않는다', async ($, on) => {
+  reset()
+  const files: Record<string, string> = { [FILE]: ASK }
+  const clock = engine(on, files)
+  await start($)
+
+  holding = true
+  const p = $.prompt.submit({ text: '이것도', wait: false, origin: { kind: 'composer' }, turnId: 't1' })
+  await heldCount(1)
+  await clock.advance(2_000)
+  await p
+  const next = JSON.stringify({ kind: '결정', text: '새로 고르기', since: SINCE })
+  files[FILE] = next
+  mt.set(FILE, 20)
+  holding = false
+  held[0]?.release()
+  await clock.settle()
+
+  expect(files[FILE]).toBe(next)
+  expect((await shown($))[1]).toBe(' 새로 고르기 · 12-04 18:40부터')
+})
+
+test('포기한 읽기가 끝내 안 끝나도 다음 3초 확인이 같은 파일을 다시 읽는다', async ($, on) => {
+  reset()
+  const files: Record<string, string> = {}
+  const clock = engine(on, files)
+  await start($)
+
+  files[FILE] = ASK
+  holdRead = true
+  await clock.advance(3_000) // 3초 확인: 내용을 읽다 멈춤 (수정 시각은 이미 봄)
+  await heldCount(1)
+  holdRead = false
+  await clock.advance(6_000) // 8초에 포기 → 9초 확인
+  expect((await shown($))[1]).toBe(' 방식 고르기 · 12-04 18:40부터')
+})
+
+test('/clear 뒤 파일 작업이 늦게 풀려도 그 사이 시작된 첫 턴의 기다림을 지우지 않는다', async ($, on) => {
+  reset()
+  const opts: Opts = { rows: [{ role: 'assistant', text: '네', toolUses: [] }] }
+  const clock = engine(on, {}, opts)
+  await start($)
+
+  holding = true
+  const cleared = $.session.load({ messages: [] })
+  await heldCount(1)
+  await clock.advance(2_000)
+  await cleared
+  const sent = $.prompt.submit({ text: '안녕', wait: false, origin: { kind: 'composer' } })
+  await clock.advance(2_000)
+  await sent
+  opts.rows = [{ role: 'user', text: '안녕', toolUses: [] }]
+  await $.turn.start({ text: '안녕', turnId: 't1' })
+  expect(await shown($, WORKING)).toEqual(BUSY)
+
+  holding = false
+  held[0]?.release()
+  await clock.settle()
+  expect(await shown($, WORKING)).toEqual(BUSY)
 })
